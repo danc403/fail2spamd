@@ -1,0 +1,13 @@
+[Unit]
+Description=Fail2Spamd Automated Intelligence Sync and Spot-Check
+After=network.target mariadb.service fail2ban.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/usr/local/bin/fail2spamd
+ExecStart=/usr/bin/python3 /usr/local/bin/fail2spamd/fail2spamd.py --action spot-check
+ExecStart=/usr/bin/python3 /usr/local/bin/fail2spamd/fail2spamd.py --action sync
+
+[Install]
+WantedBy=multi-user.target

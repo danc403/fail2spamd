@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Fail2Spamd every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=fail2spamd.service
+
+[Install]
+WantedBy=timers.target

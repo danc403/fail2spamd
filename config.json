@@ -1,0 +1,7 @@
+{
+    "mariadb": {
+        "user": "fail2spamd_user",
+        "password": "YOUR_SAFE_PASSWORD",
+        "database": "idragonfly"
+    }
+}
