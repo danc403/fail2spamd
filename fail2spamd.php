@@ -1,47 +1,33 @@
 <?php
+// Secure yur script with your preferred method.
+//require_once(realpath($_SERVER['DOCUMENT_ROOT']) . '/auth.php');
+
 /**
- * Module: manage_firewall.php
+ * Module: fail2spamd.php
  * Author: DanC403
- * Description: High-logic Fail2Ban UI. 
+ * Description: High-logic Fail2Ban orchestrator. 
  * Includes: Sudo-Python bridge, AJAX list refreshing, DB Mirroring, 
  * Real-time Jail Discovery, Rspamd Bayesian Training, and Log Spot-Checking.
  * Accessibility: Role="region" for entry/exit cues; Aria-labels for record summaries.
+ * Refined: Added stateless Ham (Healthy) traffic analysis and training.
  */
-
-// In the public repo, we assume auth.php exists or is handled by the user
-$auth_path = realpath($_SERVER['DOCUMENT_ROOT']) . '/auth.php';
-if (file_exists($auth_path)) {
-    require_once($auth_path);
-}
 
 $current_dir = dirname(__FILE__);
 $config_file = $current_dir . '/config.json';
 
 if (!file_exists($config_file)) {
-    die("Error: config.json not found. Please copy config.json.example to config.json.");
+    die("Error: config.json not found.");
 }
 
 $config_raw = file_get_contents($config_file);
 $config_data = json_decode($config_raw, true);
 $db_conf = $config_data['mariadb'];
 
-// Normalized O.O. mysqli connection using host/port for portability
-$db = new mysqli(
-    $db_conf['host'] ?? 'localhost', 
-    $db_conf['user'], 
-    $db_conf['password'], 
-    $db_conf['database'], 
-    $db_conf['port'] ?? 3306
-);
-
+$db = new mysqli($db_conf['host'], $db_conf['user'], $db_conf['password'], $db_conf['database'], $db_conf['port']);
 if ($db->connect_error) { die("DB Connection Failed"); }
 
 $is_ajax = (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && $_SERVER['HTTP_X_REQUESTED_WITH'] === 'XMLHttpRequest');
-
-/** * NORMALIZED PATHS FOR PUBLIC REPO
- * We use the standard system python and the local script path.
- */
-$python_path = "/usr/bin/python3"; 
+$python_path = "/usr/bin/python3";
 $script_path = $current_dir . "/fail2spamd.py";
 
 /**
@@ -80,10 +66,40 @@ if ($is_ajax && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['firewall_
         echo $json_out; 
         exit;
     }
+    elseif ($action === 'analyze_ham') {
+        $command_run = "sudo " . $python_path . " " . $script_path . " --action analyze-ham";
+        $json_out = shell_exec($command_run . " 2>&1");
+        echo $json_out; 
+        exit;
+    }
     elseif ($action === 'train' && !empty($_POST['data'])) {
         $data = escapeshellarg($_POST['data']);
-        $command_run = "sudo " . $python_path . " " . $script_path . " --action train --data " . $data;
+        $mode = (isset($_POST['mode']) && $_POST['mode'] === 'ham') ? '--mode ham' : '--mode spam';
+        $command_run = "sudo " . $python_path . " " . $script_path . " --action train --data " . $data . " " . $mode;
         $output = shell_exec($command_run . " 2>&1");
+    }
+elseif ($action === 'dump_intelligence') {
+        // Execute the dump via the Python bridge and return raw data to the browser
+        $command_run = "sudo " . $python_path . " " . $script_path . " --action dump-tokens";
+        $output = shell_exec($command_run . " 2>&1");
+        
+        echo json_encode(['command' => $command_run, 'data' => $output, 'success' => true]);
+        exit;
+    }
+    elseif ($action === 'load_intelligence' && isset($_FILES['intel_file'])) {
+        $tmp_file = $_FILES['intel_file']['tmp_name'];
+        $dest_file = "/tmp/intel_import.dump";
+        
+        if (move_uploaded_file($tmp_file, $dest_file)) {
+            // Pass the temporary file path to Python for rspamadm processing
+            $command_run = "sudo " . $python_path . " " . $script_path . " --action load-tokens --data " . escapeshellarg($dest_file);
+            $output = shell_exec($command_run . " 2>&1");
+            
+            echo json_encode(['command' => $command_run, 'output' => trim($output), 'success' => true]);
+        } else {
+            echo json_encode(['success' => false, 'output' => 'File upload failed.']);
+        }
+        exit;
     }
     elseif ($action === 'spot_check') {
         $command_run = "sudo " . $python_path . " " . $script_path . " --action spot-check";
@@ -102,12 +118,10 @@ if ($is_ajax && isset($_GET['refresh_list'])) {
 
 /**
  * Ban List Renderer
- * Built for screen-reader efficiency by summarizing the record in the <li> label.
  */
 function renderBanList($db, $search = "") {
     $sql = "SELECT id, ip_address, jail_name, created_at FROM firewall_bans";
     if (!empty($search)) {
-        // String concatenation with mysqli::real_escape_string for security
         $sql .= " WHERE ip_address LIKE '%" . $db->real_escape_string($search) . "%'";
     }
     $sql .= " ORDER BY created_at DESC";
@@ -116,7 +130,7 @@ function renderBanList($db, $search = "") {
     if ($res && $res->num_rows > 0) {
         while ($ban = $res->fetch_assoc()) {
             $summary = "Attacker " . $ban['ip_address'] . " in " . $ban['jail_name'] . " jail, found at " . $ban['created_at'];
-            echo '<li class="record-item" role="article" aria-label="' . htmlspecialchars($summary) . '">
+            echo '<li class="record-item" role="listitem" aria-label="' . htmlspecialchars($summary) . '">
                 <div class="record-grid">
                     <div class="record-field">
                         <strong>' . htmlspecialchars($ban['ip_address']) . '</strong>
@@ -138,10 +152,6 @@ function renderBanList($db, $search = "") {
     }
 }
 
-/**
- * Jail Discovery Fetcher
- * Queries the Python backend via sudo to get the real-time list of enabled jails.
- */
 function getEnabledJails($python_path, $script_path) {
     $cmd = "sudo " . $python_path . " " . $script_path . " --action list-jails";
     $raw = shell_exec($cmd);
@@ -153,9 +163,9 @@ function getEnabledJails($python_path, $script_path) {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Firewall Management | Fail2Spamd</title>
+    <title>Firewall Management | iDragonfly</title>
     <style>
-        :root { --primary: #007bff; --danger: #dc3545; --success: #28a745; --dark: #222; --light: #f4f4f4; }
+        :root { --primary: #007bff; --danger: #dc3545; --success: #28a745; --dark: #222; --light: #f4f4f4; --ham: #17a2b8; }
         body { font-family: sans-serif; padding: 20px; background: var(--light); color: #333; line-height: 1.5; }
         .container { max-width: 1200px; margin: auto; background: #fff; padding: 25px; border-radius: 8px; }
         header { border-bottom: 2px solid #eee; margin-bottom: 25px; padding-bottom: 10px; }
@@ -174,6 +184,9 @@ function getEnabledJails($python_path, $script_path) {
         .btn-primary { background: var(--primary); color: white; }
         .btn-danger { background: var(--danger); color: white; }
         .btn-success { background: var(--success); color: white; }
+        .btn-ham { background: var(--ham); color: white; }
+        .btn-link { background: none; border: none; color: var(--primary); padding: 0; font-size: 0.7rem; text-decoration: underline; cursor: pointer; }
+        .raw-log-block { display: none; margin-top: 10px; padding: 10px; background: #f9f9f9; border-left: 3px solid var(--primary); font-family: monospace; font-size: 0.8rem; word-break: break-all; }
         input[type="text"], select { width: 100%; padding: 12px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
         @media (max-width: 768px) { .record-grid { grid-template-columns: 1fr; } }
     </style>
@@ -205,10 +218,16 @@ function getEnabledJails($python_path, $script_path) {
         return false;
     }
 
+    function toggleRaw(id, prefix = 'spam') {
+        const el = document.getElementById('raw-' + prefix + '-' + id);
+        const current = el.style.display;
+        el.style.display = (current === 'block') ? 'none' : 'block';
+    }
+
     function analyzeAttackLogs() {
         const o = document.getElementById('output-display');
         const list = document.getElementById('attack-list');
-        o.textContent = "Parsing Apache logs for top offenders...";
+        o.textContent = "Parsing logs using jail-to-path mapping...";
         list.innerHTML = "<li>Analyzing...</li>";
 
         const f = new FormData();
@@ -220,29 +239,37 @@ function getEnabledJails($python_path, $script_path) {
             headers: { 'X-Requested-With': 'XMLHttpRequest' } 
         })
         .then(r => r.json()).then(data => {
-            o.textContent = "Analysis complete.";
+            o.textContent = "Analysis complete. Viewing top offenders tagged by origin jail.";
             list.innerHTML = "";
-            if (data.error) {
-                list.innerHTML = "<li>Error: " + data.error + "</li>";
-            } else if (data.length === 0) {
+            if (data.length === 0) {
                 list.innerHTML = "<li>No significant path attacks detected.</li>";
             } else {
-                data.forEach(item => {
+                data.forEach((item, index) => {
                     const li = document.createElement('li');
                     li.className = "record-item";
-                    li.setAttribute('role', 'article');
-                    li.setAttribute('aria-label', item.ip + " with " + item.hits + " failed hits.");
+                    li.setAttribute('role', 'listitem');
+                    const ariaSummary = "Forensic Record: IP " + item.ip + ". Request: " + item.request + ". Hits: " + item.hits + ". Jail: " + item.jail;
+                    li.setAttribute('aria-label', ariaSummary);
+                    
                     li.innerHTML = `
                         <div class="record-grid">
-                            <div class="record-field"><strong>${item.ip}</strong></div>
-                            <div class="record-field">${item.hits} Hits</div>
                             <div class="record-field">
-                                <button type="button" class="btn-success" style="width:100%;" onclick="trainRspamd('${item.ip}')">Train as Attack</button>
+                                <strong>${item.ip}</strong><br>
+                                <code style="color:#666; font-size: 0.8rem;">${item.request}</code><br>
+                                <button type="button" class="btn-link" onclick="toggleRaw(${index}, 'spam')">[Toggle Raw Log]</button>
+                            </div>
+                            <div class="record-field"><strong>${item.hits}</strong> Hits (${item.jail})</div>
+                            <div class="record-field">
+                                <button type="button" class="btn-success" style="width:100%;" 
+                                        onclick="trainRspamd('${item.ip}', this, 'spam')" 
+                                        data-raw="${item.raw.replace(/"/g, '&quot;')}"
+                                        aria-label="Train Bayesian filter for ${item.ip}">Train Spam</button>
                             </div>
                             <div class="record-field">
-                                <button type="button" class="btn-primary" style="width:100%;" onclick="quickFillBan('${item.ip}')">Prepare Ban</button>
+                                <button type="button" class="btn-primary" style="width:100%;" onclick="quickFillBan('${item.ip}', '${item.jail}')" aria-label="Prepare Ban for ${item.ip} in ${item.jail}">Lockdown</button>
                             </div>
                         </div>
+                        <div id="raw-spam-${index}" class="raw-log-block">${item.raw}</div>
                     `;
                     list.appendChild(li);
                 });
@@ -250,25 +277,85 @@ function getEnabledJails($python_path, $script_path) {
         });
     }
 
-    function trainRspamd(ip) {
+    function analyzeHealthyTraffic() {
         const o = document.getElementById('output-display');
-        o.textContent = "Training Rspamd Bayesian filter for IP: " + ip;
+        const list = document.getElementById('ham-list');
+        o.textContent = "Discovering real-time successful interactions (Status 200/301)...";
+        list.innerHTML = "<li>Analyzing...</li>";
+
         const f = new FormData();
-        f.append('firewall_action', 'train');
-        f.append('data', ip); 
+        f.append('firewall_action', 'analyze_ham');
 
         fetch(window.location.href, { 
             method: 'POST', 
             body: f, 
             headers: { 'X-Requested-With': 'XMLHttpRequest' } 
         })
-        .then(r => r.json()).then(d => { o.textContent = d.output; });
+        .then(r => r.json()).then(data => {
+            o.textContent = "Healthy traffic discovery complete.";
+            list.innerHTML = "";
+            if (data.length === 0) {
+                list.innerHTML = "<li>No recent healthy traffic found.</li>";
+            } else {
+                data.forEach((item, index) => {
+                    const li = document.createElement('li');
+                    li.className = "record-item";
+                    li.setAttribute('role', 'listitem');
+                    const ariaSummary = "Healthy Record: IP " + item.ip + ". Request: " + item.request + ". Hits: " + item.hits;
+                    li.setAttribute('aria-label', ariaSummary);
+                    
+                    li.innerHTML = `
+                        <div class="record-grid">
+                            <div class="record-field">
+                                <strong>${item.ip}</strong><br>
+                                <code style="color:#28a745; font-size: 0.8rem;">${item.request}</code><br>
+                                <button type="button" class="btn-link" onclick="toggleRaw(${index}, 'ham')">[Toggle Raw Log]</button>
+                            </div>
+                            <div class="record-field"><strong>${item.hits}</strong> Successes</div>
+                            <div class="record-field">
+                                <button type="button" class="btn-ham" style="width:100%;" 
+                                        onclick="trainRspamd('${item.ip}', this, 'ham')" 
+                                        data-raw="${item.raw.replace(/"/g, '&quot;')}"
+                                        aria-label="Train Bayesian ham for ${item.ip}">Train Ham</button>
+                            </div>
+                            <div class="record-field">
+                                <span style="color:#28a745; font-weight:bold; font-size:0.8rem;">Verified Safe</span>
+                            </div>
+                        </div>
+                        <div id="raw-ham-${index}" class="raw-log-block">${item.raw}</div>
+                    `;
+                    list.appendChild(li);
+                });
+            }
+        });
     }
 
-    function quickFillBan(ip) {
+    function trainRspamd(ip, btnElement, mode = 'spam') {
+        const o = document.getElementById('output-display');
+        const rawData = btnElement.getAttribute('data-raw');
+        
+        o.textContent = "Training Rspamd (" + mode.toUpperCase() + ") for IP: " + ip;
+        const f = new FormData();
+        f.append('firewall_action', 'train');
+        f.append('data', rawData); 
+        f.append('mode', mode);
+
+        fetch(window.location.href, { 
+            method: 'POST', 
+            body: f, 
+            headers: { 'X-Requested-With': 'XMLHttpRequest' } 
+        })
+        .then(r => r.json()).then(d => { 
+            o.textContent = d.output || "Training submission successful."; 
+        })
+        .catch(err => { o.textContent = "Training failed: " + err.message; });
+    }
+
+    function quickFillBan(ip, jail) {
         document.getElementById('ip-input').value = ip;
+        document.getElementById('jail-select').value = jail;
         document.getElementById('ip-input').focus();
-        document.getElementById('output-display').textContent = "IP " + ip + " prepared for lockdown.";
+        document.getElementById('output-display').textContent = "IP " + ip + " mapped to jail: " + jail;
     }
 
     function runSpotCheck() {
@@ -287,17 +374,67 @@ function getEnabledJails($python_path, $script_path) {
             refreshBanList();
         });
     }
+function downloadIntelligence() {
+        const o = document.getElementById('output-display');
+        o.textContent = "Generating Bayesian Intelligence Dump...";
+        const f = new FormData();
+        f.append('firewall_action', 'dump_intelligence');
+
+        fetch(window.location.href, { 
+            method: 'POST', 
+            body: f, 
+            headers: { 'X-Requested-With': 'XMLHttpRequest' } 
+        })
+        .then(r => r.json()).then(d => {
+            if (d.success) {
+                const blob = new Blob([d.data], { type: 'text/plain' });
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'rspamd_intelligence_' + new Date().toISOString().slice(0,10) + '.dump';
+                document.body.appendChild(a);
+                a.click();
+                window.URL.revokeObjectURL(url);
+                o.textContent = "Intelligence dump generated and downloaded successfully.";
+            }
+        });
+    }
+
+    function uploadIntelligence() {
+        const fileInput = document.getElementById('intel-upload-input');
+        if (fileInput.files.length === 0) return alert("Please select a .dump file first.");
+        
+        const o = document.getElementById('output-display');
+        o.textContent = "Uploading and injecting intelligence into Redis...";
+        
+        const f = new FormData();
+        f.append('firewall_action', 'load_intelligence');
+        f.append('intel_file', fileInput.files[0]);
+
+        fetch(window.location.href, { 
+            method: 'POST', 
+            body: f, 
+            headers: { 'X-Requested-With': 'XMLHttpRequest' } 
+        })
+        .then(r => r.json()).then(d => {
+            o.textContent = d.output || "Intelligence loaded successfully.";
+            fileInput.value = "";
+        });
+    }
+
     </script>
 </head>
 <body>
 
 <div class="container" role="main">
     <header>
-        <h1>Fail2Spamd Security</h1>
+        <h1>iDragonfly Network Security</h1>
         <nav class="nav-bar" aria-label="Main Navigation">
-            <a href="#" class="nav-link">Dashboard</a>
-            <a href="#" class="nav-link active">Firewall</a>
-            <a href="#" class="nav-link">Settings</a>
+            <a href="manage.php" class="nav-link">Home</a>
+            <a href="manage_vmail.php" class="nav-link">VMail</a>
+            <a href="manage_firewall.php" class="nav-link active">Firewall</a>
+            <a href="manage_rspam.php" class="nav-link">Rspamd</a>
+            <a href="audit.php" class="nav-link">Audit log</a>
         </nav>
     </header>
 
@@ -306,36 +443,51 @@ function getEnabledJails($python_path, $script_path) {
         <div class="terminal-box">
             <pre id="output-display" aria-live="polite">Awaiting instructions...</pre>
             <div class="flex-row" style="margin-top:15px;">
+<button type="button" class="btn-primary" onclick="downloadIntelligence()">Export Intel</button>
+                <div style="display:inline-block; position:relative;">
+                    <input type="file" id="intel-upload-input" style="display:none;" onchange="uploadIntelligence()">
+                    <button type="button" class="btn-success" onclick="document.getElementById('intel-upload-input').click()">Import Intel</button>
+                </div>
+
                 <form onsubmit="return handleFirewallAction(event);">
                     <input type="hidden" name="firewall_action" value="sync">
-                    <button type="submit" class="btn-primary">Sync All Active Jails</button>
+                    <button type="submit" class="btn-primary">Sync Active Jails</button>
                 </form>
-                <button type="button" class="btn-success" onclick="runSpotCheck()">Run Heuristic Spot Check</button>
-                <button type="button" class="btn-primary" onclick="analyzeAttackLogs()">Find Top Offenders</button>
+                <button type="button" class="btn-success" onclick="runSpotCheck()">Heuristic Spot Check</button>
+                <button type="button" class="btn-primary" onclick="analyzeAttackLogs()">Analyze Offender Logs</button>
+                <button type="button" class="btn-ham" onclick="analyzeHealthyTraffic()">Analyze Healthy Traffic</button>
                 <form onsubmit="if(confirm('Purge all firewall bans?')) return handleFirewallAction(event);">
                     <input type="hidden" name="firewall_action" value="reset">
-                    <button type="submit" class="btn-danger">Flush All Firewalls</button>
+                    <button type="submit" class="btn-danger">Flush All Bans</button>
                 </form>
             </div>
         </div>
     </section>
 
     <section role="region" aria-label="Top Path Attackers Discovery">
-        <h2>Top Detected Offenders (Log Analysis)</h2>
-        <p style="font-size: 0.85rem; color: #666;">Source: /var/log/apache2/access.log (Real-time aggregation)</p>
+        <h2>Top Detected Offenders (Log Forensics)</h2>
+        <p style="font-size: 0.85rem; color: #666;">Parsing recent attempts using mapping dictionary to assign jail origin.</p>
         <ul id="attack-list" class="record-list" aria-live="polite">
-            <li class="record-item" style="text-align:center;">Run "Find Top Offenders" to scan logs.</li>
+            <li class="record-item" style="text-align:center;">Run "Analyze Offender Logs" to populate forensic data.</li>
+        </ul>
+    </section>
+
+    <section role="region" aria-label="Healthy Traffic Monitor">
+        <h2>Healthy Traffic Monitor (Verified Ham)</h2>
+        <p style="font-size: 0.85rem; color: #666;">Stateless analysis of 200/301/304 successful requests for Bayesian training.</p>
+        <ul id="ham-list" class="record-list" aria-live="polite">
+            <li class="record-item" style="text-align:center;">Run "Analyze Healthy Traffic" to view successful requests.</li>
         </ul>
     </section>
 
     <section role="region" aria-label="Manual IP Lockdown Entry">
-        <h2>Dynamic IP Lockdown</h2>
+        <h2>Manual IP Lockdown</h2>
         <form onsubmit="return handleFirewallAction(event);">
             <input type="hidden" name="firewall_action" value="ban">
             <div class="flex-row">
                 <div style="flex: 2;">
                     <label for="ip-input" style="font-size:0.75rem; font-weight:bold; display:block; margin-bottom:5px;">Target IP</label>
-                    <input type="text" id="ip-input" name="ip" placeholder="e.g. 185.x.x.x" required>
+                    <input type="text" id="ip-input" name="ip" placeholder="0.0.0.0" required>
                 </div>
                 <div style="flex: 1;">
                     <label for="jail-select" style="font-size:0.75rem; font-weight:bold; display:block; margin-bottom:5px;">Target Jail</label>
@@ -356,8 +508,8 @@ function getEnabledJails($python_path, $script_path) {
     <section role="region" aria-label="Active Ban Database Mirror">
         <h2>Active Ban Mirror</h2>
         <div style="margin-bottom: 20px;">
-            <label for="search-input" style="font-size:0.75rem; font-weight:bold; display:block; margin-bottom:5px;">Live IP Filter</label>
-            <input type="text" id="search-input" placeholder="Type IP to filter..." onkeyup="refreshBanList()">
+            <label for="search-input" style="font-size:0.75rem; font-weight:bold; display:block; margin-bottom:5px;">Live Filter</label>
+            <input type="text" id="search-input" placeholder="Search IP addresses..." onkeyup="refreshBanList()">
         </div>
         <ul id="ban-list-container" class="record-list" aria-live="polite">
             <?php renderBanList($db); ?>
@@ -366,7 +518,7 @@ function getEnabledJails($python_path, $script_path) {
 </div>
 
 <footer style="text-align:center; padding: 25px; color: #888; font-size: 0.9rem;">
-    &copy; <?php echo date("Y"); ?> | Fail2Spamd Open Source Project
+    &copy; <?php echo date("Y"); ?> | iDragonfly.net Stack Management
 </footer>
 
 </body>
